@@ -1,0 +1,753 @@
+# ==================
+# 1) Namespace
+# ==================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hansae-web
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hansae-static-nginx-conf
+  namespace: hansae-web
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      server_name _;
+
+      # /upload/* -> /usr/share/nginx/html/upload/*
+      location ^~ /upload/ {
+        alias /usr/share/nginx/html/upload/;
+        try_files $uri =404;
+
+        # 캐시 원하면 켜기(필요시 조정)
+        expires 30d;
+        add_header Cache-Control "public";
+      }
+
+        # ✅ /career/*
+      location ^~ /career/ {
+        alias /usr/share/nginx/html/career/;
+        try_files $uri =404;
+        expires 30d;
+        add_header Cache-Control "public";
+      }
+
+      # 헬스체크(Ready 확인용)
+      location = /healthz {
+        return 200 "ok";
+        add_header Content-Type text/plain;
+      }
+    }
+---
+# ==================
+# 2) PV (/var/data 전체를 hostPath로 사용)
+# ==================
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: data-root-pv
+spec:
+  capacity:
+    storage: 20Gi
+  accessModes:
+    - ReadWriteMany
+  storageClassName: local-storage
+  persistentVolumeReclaimPolicy: Retain
+  hostPath:
+    path: '/var/data'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: h1-static
+  namespace: h1-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: h1-static
+  template:
+    metadata:
+      labels:
+        app: h1-static
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 8080
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+
+            # ✅ 업로드 폴더를 nginx가 보는 위치에 마운트
+            - name: data-root
+              mountPath: /usr/share/nginx/html/upload
+              subPath: upload
+
+            - name: data-root
+              mountPath: /usr/share/nginx/html/career
+              subPath: career
+
+            # ✅ RO FS에서 nginx가 필요로 하는 writable 경로
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /var/run
+
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: h1-static-nginx-conf
+        - name: data-root
+          persistentVolumeClaim:
+            claimName: data-root-pvc
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-run
+          emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: h1-static-svc
+  namespace: h1-web
+spec:
+  selector:
+    app: h1-static
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+# ==================
+# 3) PVC (Namespace 안에서 사용할 클레임)
+# ==================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-root-pvc
+  namespace: h1-web
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: local-storage
+  resources:
+    requests:
+      storage: 20Gi
+---
+# ==================
+# 4) next-main Deployment
+# ==================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: next-h1-homepage-deployment
+  namespace: h1-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: next-h1-homepage
+  template:
+    metadata:
+      labels:
+        app: next-h1-homepage
+    spec:
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: 'OnRootMismatch'
+      containers:
+        - name: next-h1-homepage
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: false
+            allowPrivilegeEscalation: false
+          image: next-h1-homepage:20251216-1705
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          volumeMounts:
+            - name: next-cache
+              mountPath: /app/.next/cache
+            - name: data-root
+              mountPath: /var/data
+            - name: data-root
+              mountPath: /app/public/upload
+              subPath: upload
+            - name: data-root
+              mountPath: /app/public/career
+              subPath: career
+      volumes:
+        - name: next-cache
+          emptyDir: {}
+        - name: data-root
+          persistentVolumeClaim:
+            claimName: data-root-pvc
+---
+# ==================
+# 5) next-main Service
+# ==================
+apiVersion: v1
+kind: Service
+metadata:
+  name: next-h1-homepage-service
+  namespace: h1-web
+spec:
+  selector:
+    app: next-h1-homepage
+  ports:
+    - port: 80
+      targetPort: 3000
+---
+# ==================
+# 6) next-h2-homepage Deployment
+# ==================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: next-h2-homepage-deployment
+  namespace: h1-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: next-h2-homepage
+  template:
+    metadata:
+      labels:
+        app: next-h2-homepage
+    spec:
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: 'OnRootMismatch'
+      containers:
+        - name: next-h2-homepage
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: false
+            allowPrivilegeEscalation: false
+          image: next-h2-homepage:20251216-1705
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          volumeMounts:
+            - name: next-cache
+              mountPath: /app/.next/cache
+            - name: data-root
+              mountPath: /var/data
+            - name: data-root
+              mountPath: /app/public/upload
+              subPath: upload
+            - name: data-root
+              mountPath: /app/public/career
+              subPath: career
+            - name: data-root
+              mountPath: /app/public/esgFile
+              subPath: esgFile
+      volumes:
+        - name: next-cache
+          emptyDir: {}
+        - name: data-root
+          persistentVolumeClaim:
+            claimName: data-root-pvc
+---
+# ==================
+# 7) next-holdings Service
+# ==================
+apiVersion: v1
+kind: Service
+metadata:
+  name: next-h2-homepage-service
+  namespace: h1-web
+spec:
+  selector:
+    app: next-h2-homepage
+  ports:
+    - port: 80
+      targetPort: 3000
+---
+# ==================
+# 1) Admin Deployment
+# ==================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: next-h1-admin-deployment
+  namespace: h1-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: next-h1-admin
+  template:
+    metadata:
+      labels:
+        app: next-h1-admin
+    spec:
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: 'OnRootMismatch'
+      containers:
+        - name: next-h1-admin
+          image: next-h1-admin:20251216-1705
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: false
+            allowPrivilegeEscalation: false
+
+          volumeMounts:
+            - name: next-cache
+              mountPath: /app/.next/cache
+            - name: data-root
+              mountPath: /var/data
+            - name: data-root
+
+      volumes:
+        - name: next-cache
+          emptyDir: {}
+        - name: data-root
+          persistentVolumeClaim:
+            claimName: data-root-pvc
+---
+# ==================
+# 3) Admin Service
+# ==================
+apiVersion: v1
+kind: Service
+metadata:
+  name: next-h1-admin-service
+  namespace: h1-web
+spec:
+  selector:
+    app: next-h1-admin
+  ports:
+    - port: 80
+      targetPort: 3000
+---
+# ==================
+# 1) Holdings Admin Deployment
+# ==================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: next-h2-admin-deployment
+  namespace: h1-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: next-h2-admin
+  template:
+    metadata:
+      labels:
+        app: next-h2-admin
+    spec:
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: 'OnRootMismatch'
+      containers:
+        - name: next-h2-admin
+          image: next-h2-admin:20251216-1705
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            readOnlyRootFilesystem: false
+            allowPrivilegeEscalation: false
+
+          volumeMounts:
+            - name: next-cache
+              mountPath: /app/.next/cache
+
+      volumes:
+        - name: next-cache
+          emptyDir: {}
+        - name: data-root
+          persistentVolumeClaim:
+            claimName: data-root-pvc
+---
+# ==================
+# 3) holdings Admin Service
+# ==================
+apiVersion: v1
+kind: Service
+metadata:
+  name: next-h2-admin-service
+  namespace: h1-web
+spec:
+  selector:
+    app: next-h2-admin
+  ports:
+    - port: 80
+      targetPort: 3000
+---
+# ==================
+# 8) Ingress (도메인 → 서비스 매핑, 와일드카드 포함)
+# ==================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: h1-api-ingress
+  namespace: h1-web
+  annotations:
+    haproxy.org/forwarded-for: 'true'
+spec:
+  ingressClassName: haproxy
+  rules:
+    - host: h1.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h1-homepage-service
+                port:
+                  number: 80
+
+    - host: '*.h1.com'
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h1-homepage-service
+                port:
+                  number: 80
+
+    - host: h2.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h2-homepage-service
+                port:
+                  number: 80
+
+    - host: '*.h2.com'
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h2-homepage-service
+                port:
+                  number: 80
+
+    - host: admin.h1.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h1-admin-service
+                port:
+                  number: 80
+
+    - host: '*.admin.h1.com'
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h1-admin-service
+                port:
+                  number: 80
+
+    - host: admin.h2.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h2-admin-service
+                port:
+                  number: 80
+
+    - host: '*.admin.h2.com'
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h2-admin-service
+                port:
+                  number: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: h1-ingress
+  namespace: h1-web
+  annotations:
+    haproxy.org/forwarded-for: 'true'
+spec:
+  ingressClassName: haproxy
+  rules:
+    - host: h1.com
+      http:
+        paths:
+          - path: /upload
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /career
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h1-homepage-service
+                port:
+                  number: 80
+
+    - host: '*.h1.com'
+      http:
+        paths:
+          - path: /upload
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /career
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h1-homepage-service
+                port:
+                  number: 80
+
+    - host: h2.com
+      http:
+        paths:
+          - path: /upload
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h2-homepage-service
+                port:
+                  number: 80
+
+    - host: '*.h2.com'
+      http:
+        paths:
+          - path: /upload
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h2-homepage-service
+                port:
+                  number: 80
+
+    - host: admin.h1.com
+      http:
+        paths:
+          - path: /upload
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /career
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h1-admin-service
+                port:
+                  number: 80
+
+    - host: '*.admin.hansae.com'
+      http:
+        paths:
+          - path: /upload
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /career
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h1-admin-service
+                port:
+                  number: 80
+
+    - host: admin.h2.com
+      http:
+        paths:
+          - path: /upload
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /career
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h2-admin-service
+                port:
+                  number: 80
+
+    - host: '*.admin.h2.com'
+      http:
+        paths:
+          - path: /upload
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /career
+            pathType: Prefix
+            backend:
+              service:
+                name: h1-static-svc
+                port:
+                  number: 80
+
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: next-h2-admin-service
+                port:
+                  number: 80
+---
+# ==================
+# 9) NetworkPolicy (🔥 내부통신/DNS만 허용 + 외부인터넷 차단)
+# ==================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-internal-only
+  namespace: h1-web
+spec:
+  podSelector: {} # (전체 Pod 대상)
+  policyTypes:
+    - Egress # ✅ CHANGED: Egress 정책 적용 선언
+
+  egress:
+    - to: # ✅ CHANGED
+        - namespaceSelector: # ✅ CHANGED
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports: # ✅ CHANGED
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

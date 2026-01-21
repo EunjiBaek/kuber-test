@@ -1,0 +1,19 @@
+controller:
+  ingressClass: haproxy
+
+  ingressClassResource:
+    name: haproxy
+    enabled: true
+    default: false
+
+  watchIngressWithoutClass: false
+
+  service:
+    type: LoadBalancer
+    externalTrafficPolicy: Local # 실제 클라이언트 IP 유지
+
+  extraArgs:
+    - --configmap-errorfiles=haproxy-controller/haproxy-errorfiles
+
+  metrics:
+    enabled: true
